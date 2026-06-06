@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pth
+*.pt
+*.egg-info/
+.env
+venv/
+.venv/
+dist/
+build/
+results/
+*.jpg
+*.png
+!data/sample_images/.gitkeep
+node_modules/
+.DS_Store
