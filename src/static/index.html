@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Billing Support Chatbot</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">&#9889;</span>
+        <div>
+          <h1>Billing Support</h1>
+          <p class="tagline">Ask about payments, meters, rebates and more</p>
+        </div>
+      </div>
+      <div class="status" id="status">
+        <span class="dot" id="status-dot"></span>
+        <span id="status-text">Connecting&hellip;</span>
+      </div>
+    </header>
+
+    <main class="chat" id="chat" role="log" aria-live="polite" aria-label="Conversation">
+      <div class="msg bot">
+        <div class="avatar" aria-hidden="true">&#129302;</div>
+        <div class="bubble">
+          <p>Hi! I'm the billing support assistant. Ask me anything about your utility bill &mdash; or pick a suggestion below to get started.</p>
+        </div>
+      </div>
+    </main>
+
+    <div class="suggestions" id="suggestions" aria-label="Suggested questions"></div>
+
+    <form class="composer" id="composer" autocomplete="off">
+      <input
+        id="input"
+        type="text"
+        placeholder="Type your billing question..."
+        aria-label="Your question"
+        maxlength="500"
+      />
+      <button type="submit" id="send" aria-label="Send">
+        <span class="send-icon" aria-hidden="true">&#10148;</span>
+      </button>
+    </form>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
