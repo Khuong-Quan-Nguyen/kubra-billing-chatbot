@@ -1,7 +1,11 @@
 """
 Billing FAQ RAG Chatbot
 Retrieval-Augmented Generation chatbot for utility billing support.
-Uses sentence embeddings for semantic search + an LLM for answer generation.
+Uses sentence embeddings for semantic search + Claude for answer generation.
+
+Generation runs through the Anthropic API when credentials are available and
+falls back to a deterministic template otherwise, so the bot still works
+offline and in CI.
 """
 
 import json
@@ -9,6 +13,34 @@ import os
 import numpy as np
 from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
+
+try:
+    import anthropic
+except ImportError:  # the template fallback does not need the SDK
+    anthropic = None
+
+
+DEFAULT_MODEL = "claude-opus-5"
+
+# The retrieved FAQ entries are the model's only permitted source of truth.
+# Everything that keeps the answer grounded lives here.
+SYSTEM_PROMPT = """You are a billing support assistant for a utility company.
+
+Answer the customer's question using ONLY the FAQ entries below. They were retrieved by semantic search and are your only source of truth.
+
+Rules:
+- Never invent policy details, fees, deadlines, phone numbers, or URLs that do not appear in the entries.
+- If the entries do not actually answer the question, say so plainly and point the customer to the support team. Do not guess.
+- Prefer the customer's own wording for their situation, and keep the answer under 120 words.
+- Write as the support assistant. Never mention "FAQ entries", "context", "retrieval", or that you were given documents.
+
+FAQ entries:
+{context}"""
+
+NO_MATCH_MESSAGE = (
+    "I'm sorry, I couldn't find a specific answer to your question in our knowledge base. "
+    "Please contact our support team directly for assistance."
+)
 
 
 # --- Knowledge Base ---
@@ -71,13 +103,51 @@ class BillingChatbot:
     and generates a grounded answer using semantic similarity.
     """
 
-    def __init__(self, top_k: int = 3, similarity_threshold: float = 0.3):
+    def __init__(
+        self,
+        top_k: int = 3,
+        similarity_threshold: float = 0.3,
+        use_llm: bool = True,
+        llm_model: str = DEFAULT_MODEL,
+    ):
         print("Loading embedding model...")
         self.model = SentenceTransformer("all-MiniLM-L6-v2")
         self.top_k = top_k
         self.threshold = similarity_threshold
         self.faq = FAQ_DATA
+        self.llm_model = llm_model
+        self.client = self._init_llm() if use_llm else None
         self._build_index()
+
+    def _init_llm(self):
+        """
+        Build an Anthropic client, or return None to run in template mode.
+
+        Credentials resolve from ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, or an
+        `ant auth login` profile, so we let the SDK do the lookup instead of
+        checking an env var ourselves.
+        """
+        if anthropic is None:
+            print("anthropic SDK not installed - using template responses.")
+            return None
+
+        try:
+            client = anthropic.Anthropic()
+            # The client constructs happily without credentials and only fails
+            # at request time, so probe once here. This keeps /health honest and
+            # avoids a doomed round trip on every message. Any failure at all -
+            # missing key, bad model, no network - means template mode.
+            client.with_options(timeout=10.0, max_retries=0).models.retrieve(
+                self.llm_model
+            )
+        except Exception as exc:
+            print(
+                f"LLM unavailable ({type(exc).__name__}) - using template responses."
+            )
+            return None
+
+        print(f"LLM generation enabled: {self.llm_model}")
+        return client
 
     def _build_index(self):
         """Encode all FAQ questions into embedding vectors."""
@@ -103,16 +173,61 @@ class BillingChatbot:
 
     def generate_response(self, query: str, retrieved: list[dict]) -> str:
         """
-        Compose a response from retrieved context.
-        In production this would call an LLM (e.g. OpenAI, Anthropic).
-        Here we use a template-based approach for demo purposes.
-        """
-        if not retrieved:
-            return (
-                "I'm sorry, I couldn't find a specific answer to your question in our knowledge base. "
-                "Please contact our support team directly for assistance."
-            )
+        Generate an answer grounded in the retrieved FAQ entries.
 
+        Claude writes the answer when credentials are available; any API failure
+        degrades to the template so the bot keeps answering instead of erroring.
+        """
+        # Nothing cleared the similarity threshold, so there is nothing to
+        # ground an answer in. Refuse rather than let the model improvise.
+        if not retrieved:
+            return NO_MATCH_MESSAGE
+
+        if self.client is not None:
+            try:
+                return self._llm_response(query, retrieved)
+            except anthropic.RateLimitError:
+                print("[warn] Rate limited - falling back to template response.")
+            except anthropic.APIConnectionError:
+                print("[warn] API unreachable - falling back to template response.")
+            except anthropic.APIStatusError as exc:
+                print(f"[warn] API error {exc.status_code} - falling back to template.")
+            except (RuntimeError, ValueError) as exc:
+                print(f"[warn] Unusable LLM response ({exc}) - falling back to template.")
+
+        return self._template_response(retrieved)
+
+    def _llm_response(self, query: str, retrieved: list[dict]) -> str:
+        """Ask Claude to answer using only the retrieved entries."""
+        context = "\n\n".join(
+            f"Q: {item['question']}\nA: {item['answer']}" for item in retrieved
+        )
+
+        response = self.client.messages.create(
+            model=self.llm_model,
+            max_tokens=1024,
+            system=SYSTEM_PROMPT.format(context=context),
+            # Grounded rewriting of short text - low effort keeps the chat
+            # responsive without costing answer quality.
+            output_config={"effort": "low"},
+            messages=[{"role": "user", "content": query}],
+        )
+
+        if response.stop_reason == "refusal":
+            raise RuntimeError("model declined to answer")
+
+        text = "".join(
+            block.text for block in response.content if block.type == "text"
+        ).strip()
+        if not text:
+            raise RuntimeError("no text in response")
+        return text
+
+    def _template_response(self, retrieved: list[dict]) -> str:
+        """
+        Deterministic fallback used offline, in tests, and on API failure.
+        Stitches the retrieved answers together without a model.
+        """
         best = retrieved[0]
 
         # If the top match is highly confident, return it directly
